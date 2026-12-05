@@ -143,13 +143,16 @@ pub fn find_duplicates(ds: &Dataset, max_dist: u32, probed: bool) -> Vec<Issue> 
         .map(|(i, _)| i)
         .collect();
 
+    let hashing = crate::lint::Progress::new("hashing images", candidates.len());
     let results: Vec<(usize, Result<Fingerprint, String>)> = candidates
         .par_iter()
         .map(|&i| {
+            hashing.step();
             let found = decode(&ds.items[i].image_path).map(|img| fingerprint_of(&img));
             (i, found.map_err(|e| e.to_string()))
         })
         .collect();
+    hashing.finish();
 
     let mut issues = Vec::new();
     let mut owners = Vec::new();
