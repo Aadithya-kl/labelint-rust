@@ -139,6 +139,8 @@ pub struct Plan {
     /// Issues of the other rules, counted by rule: deciding how to fix them
     /// takes a person, or an agent that looks at the images.
     pub manual: BTreeMap<Rule, usize>,
+    #[serde(skip)]
+    root: PathBuf,
 }
 
 impl Plan {
@@ -166,7 +168,10 @@ impl Plan {
 /// probing, so that boxes can be clipped to the real image size. Issues of
 /// other rules are only counted, in [`Plan::manual`].
 pub fn plan(ds: &Dataset, issues: &[Issue], rules: &[Rule]) -> Plan {
-    let mut out = Plan::default();
+    let mut out = Plan {
+        root: ds.root.clone(),
+        ..Plan::default()
+    };
     for issue in issues {
         if !(rules.contains(&issue.rule) && FIXABLE.contains(&issue.rule)) {
             *out.manual.entry(issue.rule).or_default() += 1;
@@ -612,16 +617,58 @@ pub fn apply(plan: &Plan) -> Result<Applied> {
 }
 
 /// Writes the planned rewrites of `plan` as a unified diff without modifying
-/// any files.
-pub fn write_diff(w: &mut dyn Write, plan: &Plan, p: &Palette) -> Result<()> {
+/// any files. Returns any changes that could not be rewritten.
+pub fn write_diff(w: &mut dyn Write, plan: &Plan, p: &Palette) -> Result<Vec<Skipped>> {
+    let mut all_skipped = Vec::new();
     for f in &plan.files {
-        let (old, new, changed, _) = rewrite_file(f)?;
+        let (old, new, changed, skipped) = rewrite_file(f)?;
+        all_skipped.extend(skipped);
         if changed == 0 || new == old {
             continue;
         }
-        write_file_diff(w, &f.file, &old, &new, p).map_err(|e| Error::io(&f.path, e))?;
+        let rel = diff_path(&f.path, &plan.root, &f.file);
+        write_file_diff(w, &rel, &old, &new, p).map_err(|e| Error::io(&f.path, e))?;
     }
-    Ok(())
+    Ok(all_skipped)
+}
+
+/// A concise one-line summary of `plan` for `stderr` when `--diff` runs.
+pub fn diff_summary(plan: &Plan, extra_skipped: usize) -> String {
+    let skipped = plan.skipped.len() + extra_skipped;
+    let manual: usize = plan.manual.values().sum();
+    let mut out = if plan.is_empty() {
+        String::from("Nothing to fix")
+    } else {
+        format!(
+            "Would fix {} in {} ({} clipped, {} removed)",
+            plural(plan.changes().count(), "object", "objects"),
+            plural(plan.files.len(), "file", "files"),
+            plan.count(Action::Clip),
+            plan.count(Action::Remove),
+        )
+    };
+    if skipped > 0 {
+        out.push_str(&format!("; {skipped} skipped"));
+    }
+    if manual > 0 {
+        out.push_str(&format!("; {manual} manual"));
+    }
+    out.push('.');
+    out
+}
+
+fn diff_path(path: &Path, root: &Path, fallback: &str) -> String {
+    if !root.as_os_str().is_empty() {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return display_path(rel);
+        }
+        if let (Ok(abs_path), Ok(abs_root)) = (std::path::absolute(path), std::path::absolute(root))
+            && let Ok(rel) = abs_path.strip_prefix(&abs_root)
+        {
+            return display_path(rel);
+        }
+    }
+    fallback.to_string()
 }
 
 fn not_done(f: &FileFix, c: &Change, reason: &str) -> Skipped {
@@ -1255,46 +1302,100 @@ enum DiffOp<'a> {
     Insert(&'a str),
 }
 
-fn diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
-    let prefix = old
-        .iter()
-        .zip(new.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let old_mid = &old[prefix..];
-    let new_mid = &new[prefix..];
-    let suffix = old_mid
-        .iter()
-        .rev()
-        .zip(new_mid.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let a = &old_mid[..old_mid.len() - suffix];
-    let b = &new_mid[..new_mid.len() - suffix];
-
-    let mut ops = Vec::with_capacity(old.len() + b.len());
-    ops.extend(old[..prefix].iter().copied().map(DiffOp::Keep));
-    if a.is_empty() {
-        ops.extend(b.iter().copied().map(DiffOp::Insert));
-    } else if b.is_empty() {
-        ops.extend(a.iter().copied().map(DiffOp::Delete));
-    } else {
-        ops.extend(myers_ops(a, b));
+fn is_sync(old: &[&str], i: usize, new: &[&str], j: usize) -> bool {
+    let rem_old = old.len() - i;
+    let rem_new = new.len() - j;
+    if rem_old == 0 && rem_new == 0 {
+        return true;
     }
-    ops.extend(old[old.len() - suffix..].iter().copied().map(DiffOp::Keep));
+    if rem_old >= 3 && rem_new >= 3 {
+        old[i..i + 3] == new[j..j + 3]
+    } else {
+        rem_old == rem_new && old[i..] == new[j..]
+    }
+}
 
-    // Keep '-' lines before '+' lines in each contiguous edit block.
-    let mut i = 0;
-    while i < ops.len() {
-        if matches!(ops[i], DiffOp::Keep(_)) {
+fn find_sync(old: &[&str], i: usize, new: &[&str], j: usize) -> (usize, usize) {
+    let max_d = 128.min((old.len() - i) + (new.len() - j));
+    for d in 1..=max_d {
+        for di in 0..=d.min(old.len() - i) {
+            let dj = d - di;
+            if j + dj <= new.len() && is_sync(old, i + di, new, j + dj) {
+                return (i + di, j + dj);
+            }
+        }
+    }
+
+    let mut window = 4096usize;
+    loop {
+        let old_end = (i + window).min(old.len());
+        let new_end = (j + window).min(new.len());
+        let mut map: HashMap<(&str, &str, &str), usize> = HashMap::new();
+        for nj in j..new_end.saturating_sub(2) {
+            map.entry((new[nj], new[nj + 1], new[nj + 2])).or_insert(nj);
+        }
+        for oi in i..old_end.saturating_sub(2) {
+            if let Some(&nj) = map.get(&(old[oi], old[oi + 1], old[oi + 2])) {
+                return (oi, nj);
+            }
+        }
+        if old_end == old.len() && new_end == new.len() {
+            break;
+        }
+        window *= 4;
+    }
+
+    let mut oi = old.len();
+    let mut nj = new.len();
+    while oi > i && nj > j && old[oi - 1] == new[nj - 1] {
+        oi -= 1;
+        nj -= 1;
+    }
+    (oi, nj)
+}
+
+fn diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    const MAX_MYERS_WINDOW: usize = 512;
+    let mut ops = Vec::with_capacity(old.len().max(new.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            ops.push(DiffOp::Keep(old[i]));
             i += 1;
+            j += 1;
             continue;
         }
-        let start = i;
-        while i < ops.len() && !matches!(ops[i], DiffOp::Keep(_)) {
-            i += 1;
+        let (next_i, next_j) = find_sync(old, i, new, j);
+        let a = &old[i..next_i];
+        let b = &new[j..next_j];
+        if a.is_empty() {
+            ops.extend(b.iter().copied().map(DiffOp::Insert));
+        } else if b.is_empty() {
+            ops.extend(a.iter().copied().map(DiffOp::Delete));
+        } else if a.len() + b.len() <= MAX_MYERS_WINDOW {
+            ops.extend(myers_ops(a, b));
+        } else {
+            ops.extend(a.iter().copied().map(DiffOp::Delete));
+            ops.extend(b.iter().copied().map(DiffOp::Insert));
         }
-        ops[start..i].sort_by_key(|op| match op {
+        i = next_i;
+        j = next_j;
+    }
+    ops.extend(old[i..].iter().copied().map(DiffOp::Delete));
+    ops.extend(new[j..].iter().copied().map(DiffOp::Insert));
+
+    // Keep '-' lines before '+' lines in each contiguous edit block.
+    let mut idx = 0;
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Keep(_)) {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < ops.len() && !matches!(ops[idx], DiffOp::Keep(_)) {
+            idx += 1;
+        }
+        ops[start..idx].sort_by_key(|op| match op {
             DiffOp::Delete(_) => 0,
             DiffOp::Insert(_) => 1,
             DiffOp::Keep(_) => 2,
@@ -1387,8 +1488,8 @@ fn write_file_diff(
     p: &Palette,
 ) -> io::Result<()> {
     const CONTEXT: usize = 3;
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
+    let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
     let ops = diff_lines(&old_lines, &new_lines);
     let edits: Vec<usize> = ops
         .iter()
@@ -1451,10 +1552,18 @@ fn write_file_diff(
         )?;
         let (minus, plus) = (p.error, p.ok);
         for op in &ops[h_start..h_end] {
-            match op {
-                DiffOp::Keep(line) => writeln!(w, " {line}")?,
-                DiffOp::Delete(line) => writeln!(w, "{minus}-{line}{minus:#}")?,
-                DiffOp::Insert(line) => writeln!(w, "{plus}+{line}{plus:#}")?,
+            let (prefix, style, raw) = match op {
+                DiffOp::Keep(line) => (' ', anstyle::Style::new(), *line),
+                DiffOp::Delete(line) => ('-', minus, *line),
+                DiffOp::Insert(line) => ('+', plus, *line),
+            };
+            let (body, has_nl) = match raw.strip_suffix('\n') {
+                Some(b) => (b, true),
+                None => (raw, false),
+            };
+            writeln!(w, "{style}{prefix}{body}{style:#}")?;
+            if !has_nl {
+                writeln!(w, "\\ No newline at end of file")?;
             }
         }
     }
@@ -1598,5 +1707,64 @@ mod tests {
  12
 ";
         assert_eq!(diff, expected);
+    }
+
+    #[test]
+    fn unified_diff_preserves_crlf_and_missing_eof_newline() {
+        let old = "a\r\nb\r\nc";
+        let new = "a\r\nx\r\nc";
+        let mut buf = Vec::new();
+        write_file_diff(&mut buf, "a.txt", old, new, &Palette::plain()).unwrap();
+        let diff = String::from_utf8(buf).unwrap();
+        let expected = "\
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ a\r
+-b\r
++x\r
+ c
+\\ No newline at end of file
+";
+        assert_eq!(diff, expected);
+
+        let old2 = "a\nb";
+        let new2 = "a\nc";
+        let mut buf2 = Vec::new();
+        write_file_diff(&mut buf2, "b.txt", old2, new2, &Palette::plain()).unwrap();
+        let diff2 = String::from_utf8(buf2).unwrap();
+        let expected2 = "\
+--- a/b.txt
++++ b/b.txt
+@@ -1,2 +1,2 @@
+ a
+-b
+\\ No newline at end of file
++c
+\\ No newline at end of file
+";
+        assert_eq!(diff2, expected2);
+    }
+
+    #[test]
+    fn unified_diff_handles_large_files_with_distant_edits_and_big_gaps() {
+        let mut old_lines: Vec<String> = (1..=10_000).map(|i| format!("line {i}")).collect();
+        let mut new_lines = old_lines.clone();
+        new_lines[4] = "line 5 edited".to_string();
+        new_lines[9994] = "line 9995 edited".to_string();
+        // Also delete a 300-line block in the middle (> 128-line diagonal window).
+        new_lines.drain(4000..4300);
+
+        let old = old_lines.join("\n") + "\n";
+        let new = new_lines.join("\n") + "\n";
+        let mut buf = Vec::new();
+        write_file_diff(&mut buf, "big.json", &old, &new, &Palette::plain()).unwrap();
+        let diff = String::from_utf8(buf).unwrap();
+        assert!(diff.contains("-line 5\n+line 5 edited\n"), "{diff}");
+        assert!(diff.contains("-line 4001\n"), "{diff}");
+        assert!(diff.contains("-line 4300\n"), "{diff}");
+        assert!(diff.contains("-line 9995\n+line 9995 edited\n"), "{diff}");
+        assert_eq!(diff.matches("@@ ").count(), 3, "{diff}");
+        old_lines.clear();
     }
 }

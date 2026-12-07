@@ -244,6 +244,7 @@ struct FixArgs {
     #[arg(long)]
     write: bool,
     /// Print planned changes as a unified diff without writing
+    /// (apply from the dataset directory with `git apply` or `patch -p1`)
     #[arg(long, conflicts_with = "write")]
     diff: bool,
     /// Rules to fix (repeatable or comma-separated) [default: degenerate-box,
@@ -602,8 +603,12 @@ fn fix(args: FixArgs, p: &Palette) -> Result<ExitCode> {
     let plan = labelint::fix::plan(&ds, &issues, &rules);
     let mut out = std::io::stdout().lock();
     if args.diff {
-        labelint::fix::write_diff(&mut out, &plan, p)?;
+        let runtime_skipped = labelint::fix::write_diff(&mut out, &plan, p)?;
         out.flush()?;
+        eprintln!(
+            "{}",
+            labelint::fix::diff_summary(&plan, runtime_skipped.len())
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let applied = if args.write && !plan.is_empty() {
