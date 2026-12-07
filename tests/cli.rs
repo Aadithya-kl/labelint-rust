@@ -1677,6 +1677,42 @@ fn fix_shows_changes_then_writes_them_to_yolo_labels() {
 }
 
 #[test]
+fn fix_diff_prints_unified_diff_without_writing() {
+    let dir = TempDir::new("fix-diff-yolo");
+    dir.write("data.yaml", DATA_YAML);
+    dir.png("images/train/a.png", 64, 48, 1);
+    dir.png("images/val/b.png", 64, 48, 2);
+    let before = "0 0.5 0.5 0.2 0.2\r\n0 0.5 0.5 0.2 0.2\r\n1 0.9 0.5 0.4 0.2\r\n0 0.3 0.3 0 0.1\r\n1 0.2 0.2 0.1 0.1\r\n";
+    dir.write("labels/train/a.txt", before);
+    dir.write("labels/val/b.txt", "0 0.5 0.5 0.2 0.2\n");
+    let label = dir.path().join("labels/train/a.txt");
+    let path = s(dir.path());
+
+    let (code, stdout, stderr) = labelint(&["fix", path, "--diff"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    for want in [
+        "--- a/",
+        "+++ b/",
+        "@@ -1,5 +1,3 @@",
+        " 0 0.5 0.5 0.2 0.2\n",
+        "-0 0.5 0.5 0.2 0.2\n",
+        "-1 0.9 0.5 0.4 0.2\n",
+        "+1 0.85 0.5 0.3 0.2\n",
+        "-0 0.3 0.3 0 0.1\n",
+        " 1 0.2 0.2 0.1 0.1\n",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in\n{stdout}");
+    }
+    assert_eq!(fs::read_to_string(&label).unwrap(), before);
+
+    // Conflicts with --write and --output json.
+    let (code, _, _) = labelint(&["fix", path, "--diff", "--write"]);
+    assert_ne!(code, 0);
+    let (code, _, _) = labelint(&["fix", path, "--diff", "--output", "json"]);
+    assert_ne!(code, 0);
+}
+
+#[test]
 fn fix_edits_coco_files_in_place() {
     let dir = TempDir::new("fix-coco");
     dir.png("images/val/a.png", 64, 48, 1);
